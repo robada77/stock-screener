@@ -28,7 +28,8 @@ def add_indicators(df):
 
 
 def check(df, rsi_days, rsi_max, squeeze_pct,
-          use_ma=True, use_rsi=True, use_bb=True, vol_min=0.0, use_early=False, gap_max=8, use_obv=False, score_mode=False, index_close=None):
+          use_ma=True, use_rsi=True, use_bb=True, vol_min=0.0, use_early=False, gap_max=8, use_obv=False, score_mode=False, gc_pair=None, gc_days=3, use_long=False, use_macd=False, macd_days=2, use_align=False,
+          index_close=None):
     """조건 검색: 모두 만족하면 결과 dict. 점수제: RSI 상한만 거르고 점수를 매김"""
     df = df[df["Volume"] > 0]  # 거래정지일 제외
     if len(df) < 140:
@@ -54,6 +55,28 @@ def check(df, rsi_days, rsi_max, squeeze_pct,
         if len(rs) > 60:
             rs_ret = (rs.iloc[-1] / rs.iloc[-61] - 1) * 100
             rs_strong = rs.iloc[-1] > rs.iloc[-50:].mean()
+    # 골든크로스 초입: 최근 gc_days 거래일 안에 단기선이 장기선을 상향 돌파하고 지금도 위
+    golden = False
+    if gc_pair:
+        fast = df["Close"].rolling(gc_pair[0]).mean()
+        slow = df["Close"].rolling(gc_pair[1]).mean()
+        cross = (fast > slow) & (fast.shift() <= slow.shift())
+        golden = bool(cross.iloc[-gc_days:].any() and fast.iloc[-1] > slow.iloc[-1])
+        if len(gc_pair) == 3:  # 직전: 단기선이 아래 2% 이내에서 간격을 좁히는 중
+            gaps = (slow - fast) / slow
+            golden = bool(0 <= gaps.iloc[-1] <= 0.02 and gaps.iloc[-1] < gaps.iloc[-4])
+    # MACD 상승 전환: 히스토그램이 연속 증가 중이고, 아직 음수이거나 최근 3일 안에 양수 전환
+    macd = df["Close"].ewm(span=12, adjust=False).mean() - df["Close"].ewm(span=26, adjust=False).mean()
+    hist = macd - macd.ewm(span=9, adjust=False).mean()
+    macd_turn = bool((hist.iloc[-(macd_days + 1):].diff().dropna() > 0).all()
+                     and (hist.iloc[-4:] <= 0).any())
+    # 정배열 근접: 5·20·60일선이 3% 오차 안에서 순서를 갖추고 5일선이 상승
+    ma5, ma20, ma60 = (df["Close"].rolling(n).mean() for n in (5, 20, 60))
+    aligned = bool(ma5.iloc[-1] >= ma20.iloc[-1] * 0.97 and ma20.iloc[-1] >= ma60.iloc[-1] * 0.97
+                   and ma5.iloc[-1] > ma5.iloc[-4] and last["Close"] >= ma20.iloc[-1])
+    # 장기 하락 제외: 100일선(약 20주선) 아래면 탈락 (점수순에도 적용)
+    if use_long and last["Close"] <= df["Close"].iloc[-100:].mean():
+        return None
     extra = {}
     if score_mode:
         if last["RSI"] > rsi_max:
@@ -66,10 +89,20 @@ def check(df, rsi_days, rsi_max, squeeze_pct,
             ("5일선돌파", breakout, 10),
             ("거래량증가", volume >= 1.3, 10),
         ]
+        if gc_pair:
+            checks.append(("골든크로스", golden, 20))
+        if use_macd:
+            checks.append(("MACD전환", macd_turn, 15))
+        if use_align:
+            checks.append(("정배열근접", aligned, 15))
         extra = {"점수": sum(w for _, ok, w in checks if ok),
                  "충족조건": ", ".join(n for n, ok, _ in checks if ok)}
         use_early = use_obv = use_ma = use_rsi = use_bb = False
         vol_min = 0.0
+    if gc_pair and not score_mode and not golden:
+        return None
+    if not score_mode and ((use_macd and not macd_turn) or (use_align and not aligned)):
+        return None
     if use_early and not early:
         return None
     # OBV: 오른 날 거래량은 더하고 내린 날은 뺀 누적값
@@ -82,6 +115,8 @@ def check(df, rsi_days, rsi_max, squeeze_pct,
         return None
     return {
         **extra,
+        "MACD전환": "○" if macd_turn else "-",
+        "정배열근접": "○" if aligned else "-",
         "RS 60일(%)": None if rs_ret is None else round(rs_ret, 1),
         "종가": round(float(last["Close"]), 2),
         "등락률(%)": round((last["Close"] / prev["Close"] - 1) * 100, 2),
@@ -207,7 +242,7 @@ def main():
         squeeze = st.slider("밴드폭: 최근 120일 중 하위 %", 5, 50, 20, 5)
         st.subheader("조건 켜고 끄기")
         if score_mode:
-            st.caption("점수순에서는 아래 조건 대신 점수를 씁니다. RSI 상한과 밴드폭 %는 적용됩니다.")
+            st.caption("점수순에서는 아래 조건 대신 점수를 씁니다. RSI 상한, 밴드폭 %, 장기 하락 제외는 적용됩니다.")
         use_ma = st.checkbox("5일선 돌파", True)
         use_rsi = st.checkbox("RSI 상승", True)
         use_bb = st.checkbox("볼린저밴드 수축", True)
@@ -215,6 +250,13 @@ def main():
         use_early = st.checkbox("상승 초입 (20일선 위·상승)", True)
         gap_max = st.slider("20일선에서 최대 이격 %", 3, 20, 8)
         use_obv = st.checkbox("OBV 상승 (매수 거래량 누적)", True)
+        gc_options = {"끔": None, "5일·20일선 직전": (5, 20, "pre"), "5일·20일선": (5, 20), "20일·60일선": (20, 60)}
+        gc_pair = gc_options[st.selectbox("골든크로스", list(gc_options))]
+        gc_days = st.slider("골든크로스 발생 후 며칠 이내", 1, 10, 3)
+        use_long = st.checkbox("장기 하락 제외 (100일선 위)", False)
+        use_macd = st.checkbox("MACD 상승 전환", False)
+        macd_days = st.slider("MACD 막대 연속 개선 일수", 1, 5, 2)
+        use_align = st.checkbox("정배열 근접 (5·20·60일선)", False)
         run = st.button("검색 시작", type="primary")
 
     if run:
@@ -225,7 +267,8 @@ def main():
             return
         if not has_cap:
             st.warning("시가총액 정보를 받지 못해 일부 종목은 순서와 무관하게 검색됩니다.")
-        params = (rsi_days, rsi_max, squeeze, use_ma, use_rsi, use_bb, vol_min, use_early, gap_max, use_obv, score_mode)
+        params = (rsi_days, rsi_max, squeeze, use_ma, use_rsi, use_bb, vol_min, use_early, gap_max, use_obv, score_mode, gc_pair, gc_days, use_long,
+                  use_macd, macd_days, use_align)
         indexes = {}
         for name in listing["시장"].unique():
             try:
